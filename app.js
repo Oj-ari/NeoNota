@@ -5,7 +5,7 @@
  * mutta ei tulkitse arvoja eikä anna hoitosuosituksia.
  */
 'use strict';
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const STORE_KEY = 'neonota.v1';
 
 // ---------- apufunktiot ----------
@@ -29,9 +29,12 @@ const num = v => { if (v === '' || v == null) return null; const n = parseFloat(
 const fmtN = (n, dec = 0) => (n == null || isNaN(n)) ? '–' : n.toFixed(dec).replace('.', ',');
 const avg = a => { const v = a.filter(x => x != null && !isNaN(x)); return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null; };
 const minutesOf = s => { const t = String(s).slice(11, 16).split(':').map(Number); return t[0] * 60 + t[1]; };
+const fmtHM = h => h == null ? '–' : `${Math.floor(h)} h ${pad(Math.round((h - Math.floor(h)) * 60))} min`;
+const sleepHours = (bed, wake) => Math.round((parseLocal(wake) - parseLocal(bed)) / 36e5 * 100) / 100;
 const pct = (a, b) => b ? Math.round(a / b * 100) : 0;
 
 function toast(msg, ms = 2400) {
+  document.querySelectorAll('.toast').forEach(x => x.remove());
   const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; document.body.appendChild(t);
   setTimeout(() => t.remove(), ms);
 }
@@ -43,7 +46,7 @@ function download(name, text, type) {
 }
 
 // ---------- tila ----------
-const defaultState = () => ({ version: 1, people: [], activePerson: null, entries: [], plans: [], custom: { triggers: [], meds: [], measures: [] }, lastBackup: null });
+const defaultState = () => ({ version: 1, people: [], activePerson: null, entries: [], plans: [], custom: { triggers: [], meds: [], measures: [] }, lastBackup: null, sleeping: {} });
 let state = load();
 function load() {
   try { const s = JSON.parse(localStorage.getItem(STORE_KEY)); if (s && s.version) { const d = defaultState(); return { ...d, ...s, custom: { ...d.custom, ...(s.custom || {}) } }; } } catch (e) { console.error(e); }
@@ -55,6 +58,9 @@ function save() {
 }
 const person = id => state.people.find(p => p.id === id);
 const activePerson = () => person(state.activePerson) || state.people[0] || null;
+const ALL_TILES = ['headache', 'pef', 'bp', 'spo2', 'weight', 'med', 'mood', 'sleep', 'temp', 'note', 'symptom', 'glucose', 'custom'];
+const DEFAULT_TILES = ['headache', 'pef', 'bp', 'spo2', 'weight', 'med', 'mood', 'sleep', 'temp', 'note'];
+const tilesOf = p => (p && Array.isArray(p.tiles) ? p.tiles.filter(t => ALL_TILES.includes(t)) : DEFAULT_TILES);
 const COLORS = ['#2f6fd6', '#e05a47', '#2e9d62', '#9c5bd6', '#d68a2f', '#1f9bb0', '#c74c8a'];
 
 // ---------- kirjaustyypit ----------
@@ -112,7 +118,7 @@ const FORMS = {
   glucose: [tsField, { k: 'mmol', label: 'Verensokeri', type: 'number', unit: 'mmol/l', step: '0.1', w: 'fh', min: 1, max: 40, req: 1 }, { k: 'timing', label: 'Ajankohta', type: 'radio', options: ['Paasto', 'Ennen ateriaa', 'Aterian jälkeen', 'Iltapala tai yö'], w: 'fw' }, notesField],
   custom: [tsField, { k: 'name', label: 'Mitä mitattiin?', type: 'text', list: 'measures', ph: 'Esim. vyötärönympärys', w: 'fw', req: 1 }, { k: 'value', label: 'Arvo', type: 'text', w: 'fh', req: 1 }, { k: 'unit', label: 'Yksikkö', type: 'text', ph: 'Esim. cm', w: 'fh' }, notesField],
   med: [tsField, { k: 'name', label: 'Lääke', type: 'text', list: 'meds', w: 'fw', req: 1 }, { k: 'dose', label: 'Annos', type: 'text', ph: 'Esim. 1 tabletti tai 2 suihketta', w: 'fw' }, { k: 'reason', label: 'Syy', type: 'text', ph: 'Esim. päänsärky, säännöllinen lääke', w: 'fw' }, notesField],
-  sleep: [{ k: 'ts', label: 'Heräämisaamu', type: 'datetime', w: 'fw' }, { k: 'hours', label: 'Unen määrä', type: 'number', unit: 'h', step: '0.5', w: 'fh', min: 0, max: 24, req: 1 }, { k: 'wakings', label: 'Heräilyt', type: 'number', unit: 'kertaa', w: 'fh', min: 0, max: 30 },
+  sleep: [{ k: 'bed', label: 'Nukahti', type: 'datetime', w: 'fw', noDefault: 1 }, { k: 'ts', label: 'Heräsi', type: 'datetime', w: 'fw' }, { k: 'hours', label: 'Unen määrä', type: 'number', unit: 'h', step: '0.5', w: 'fh', min: 0, max: 24, ph: 'Lasketaan ajoista' }, { k: 'wakings', label: 'Heräilyt', type: 'number', unit: 'kertaa', w: 'fh', min: 0, max: 30 },
     { k: 'quality', label: 'Unen laatu', type: 'radio', options: ['Hyvä', 'Kohtalainen', 'Huono'], w: 'fw' }, notesField],
   mood: [tsField, { k: 'mood', label: 'Mieliala', type: 'radio', options: [['5', '😄'], ['4', '🙂'], ['3', '😐'], ['2', '🙁'], ['1', '😢']], w: 'fw' },
     { k: 'energy', label: 'Vireys', type: 'radio', options: [['3', 'Pirteä'], ['2', 'Tavallinen'], ['1', 'Väsynyt']], w: 'fw' },
@@ -157,7 +163,7 @@ function entrySummary(e) {
     case 'glucose': return `${fmtN(num(d.mmol), 1)} mmol/l${d.timing ? `, ${d.timing.toLowerCase()}` : ''}`;
     case 'custom': return `${d.name}: ${d.value} ${d.unit || ''}`;
     case 'med': return [d.name, d.dose, d.reason].filter(Boolean).join(', ');
-    case 'sleep': return `${fmtN(num(d.hours), 1)} h${d.quality ? `, ${d.quality.toLowerCase()}` : ''}`;
+    case 'sleep': return `${fmtHM(num(d.hours))}${d.bed ? ` (klo ${fmtTime(d.bed)}–)` : ''}${d.quality ? `, ${d.quality.toLowerCase()}` : ''}`;
     case 'mood': return ['mieliala ' + (FORMS.mood[1].options.find(o => o[0] === d.mood) || ['', '–'])[1], d.stress === '3' ? 'paljon stressiä' : ''].filter(Boolean).join(', ');
     case 'note': return String(d.text || '').slice(0, 80);
   }
@@ -171,7 +177,7 @@ function renderField(f, data) {
   const lab = `<label class="f" for="f_${f.k}">${esc(f.label)}${f.unit ? ` <span class="unit">(${esc(f.unit)})</span>` : ''}</label>`;
   let inner = '';
   switch (f.type) {
-    case 'datetime': inner = `<input id="f_${f.k}" type="datetime-local" data-k="${f.k}" value="${esc(v || localISO())}">`; break;
+    case 'datetime': inner = `<input id="f_${f.k}" type="datetime-local" data-k="${f.k}" value="${esc(v || (f.noDefault ? '' : localISO()))}">`; break;
     case 'number': inner = `<input id="f_${f.k}" type="text" inputmode="decimal" data-k="${f.k}" value="${esc(v ?? '')}" ${f.ph ? `placeholder="${esc(f.ph)}"` : ''}>`; break;
     case 'text': inner = `<input id="f_${f.k}" type="text" data-k="${f.k}" value="${esc(v ?? '')}" ${f.list ? `list="dl_${f.list}"` : ''} ${f.ph ? `placeholder="${esc(f.ph)}"` : ''} autocomplete="off">`; break;
     case 'textarea': inner = `<textarea id="f_${f.k}" data-k="${f.k}" ${f.ph ? `placeholder="${esc(f.ph)}"` : ''}>${esc(v ?? '')}</textarea>`; break;
@@ -242,6 +248,10 @@ function validate(type, spec, d) {
   if (type === 'headache' && (d.intensity == null)) return 'Valitse kivun voimakkuus';
   if (type === 'pef' && pefBest(d) == null) return 'Anna vähintään yksi puhallus';
   if (type === 'bp' && (num(d.s1) == null || num(d.d1) == null)) return 'Anna vähintään ensimmäinen mittaus (ylä- ja alapaine)';
+  if (type === 'sleep') {
+    if (d.bed && d.bed >= d.ts) return 'Nukahtamisen pitää olla ennen heräämistä';
+    if (!d.bed && num(d.hours) == null) return 'Anna nukahtamisaika tai unen määrä';
+  }
   return null;
 }
 
@@ -396,9 +406,9 @@ function route() {
   switch (parts[0]) {
     case 'uusi': return parts[1] ? viewForm(parts[1], q) : viewNew();
     case 'historia': return viewHistory(q);
-    case 'seuranta': return parts[1] === 'uusi' ? viewPlanForm(q) : viewPlans();
+    case 'seuranta': return parts[1] === 'uusi' ? viewPlanForm(q) : viewPlans(q);
     case 'raportti': return viewReport(q);
-    case 'asetukset': return viewSettings();
+    case 'asetukset': return parts[1] === 'tuonti' ? viewImport() : viewSettings(q);
     default: return viewHome();
   }
 }
@@ -433,11 +443,19 @@ function viewHome() {
   const slots = todaySlots(p);
   const recent = state.entries.filter(e => e.personId === p.id).sort((a, b) => b.ts.localeCompare(a.ts)).slice(0, 6);
   const needBackup = state.entries.length > 5 && (!state.lastBackup || daysBetween(parseLocal(state.lastBackup), new Date()) > 30);
-  const quick = ['pef', 'bp', 'spo2', 'weight', 'med', 'mood', 'sleep', 'temp', 'note'];
+  const tiles = tilesOf(p);
+  const [first, ...quick] = tiles;
+  const bigLabel = first === 'headache' ? 'Merkitse päänsärky' : `Kirjaa: ${TYPES[first]?.label || ''}`;
+  const sleeping = (state.sleeping || {})[p.id];
+  const showSleep = tiles.includes('sleep');
   app().innerHTML = `
     ${needBackup ? `<div class="notice">Varmuuskopiota ei ole otettu ${state.lastBackup ? 'kuukauteen' : 'vielä'}. <a href="#/asetukset">Ota varmuuskopio</a></div>` : ''}
-    <a class="btn primary big block" href="#/uusi/headache">🤕 Merkitse päänsärky</a>
-    <h2>Kirjaa (${esc(p.name)})</h2>
+    ${first && first !== 'sleep' ? `<a class="btn primary big block" href="#/uusi/${first}">${TYPES[first].ic} ${esc(bigLabel)}</a>` : ''}
+    ${showSleep ? `<div class="card sleepbox">${sleeping
+      ? `<div class="row"><div style="flex:1"><b>😴 Nukkuu</b><div class="small muted">Nukahti ${fmtDay(sleeping)} klo ${fmtTime(sleeping)} · ${fmtHM(sleepHours(sleeping, localISO()))} sitten</div></div>
+         <button class="btn primary" id="wake">🌅 Heräsi nyt</button></div><p class="small" style="margin:6px 0 0"><a href="javascript:void 0" id="sleepcancel">Peru nukahtaminen</a></p>`
+      : `<div class="row"><div style="flex:1"><b>Uni</b><div class="small muted">${lastSleepTxt(p)}</div></div><button class="btn" id="sleepnow">🌙 Nukahti nyt</button></div>`}</div>` : ''}
+    <h2 class="row" style="justify-content:space-between">Kirjaa (${esc(p.name)}) <a class="small" style="font-weight:400" href="#/asetukset?osio=pikavalinnat">Muokkaa järjestystä</a></h2>
     <div class="grid">${quick.map(t => `<a class="tile" href="#/uusi/${t}"><span class="ic">${TYPES[t].ic}</span>${TYPES[t].label}</a>`).join('')}</div>
     <p class="small"><a href="#/uusi">Kaikki kirjaustyypit</a></p>
     <h2>Tänään</h2>
@@ -450,6 +468,22 @@ function viewHome() {
     <h2>Viimeisimmät</h2>
     <div class="card list">${recent.length ? recent.map(itemHTML).join('') : '<p class="muted small" style="margin:0">Ei vielä merkintöjä.</p>'}</div>`;
   bindItems();
+  if ($('#sleepnow')) $('#sleepnow').onclick = () => {
+    state.sleeping = state.sleeping || {}; state.sleeping[p.id] = localISO(); save(); toast(`Hyvää yötä! Nukahtaminen kirjattu klo ${fmtTime(localISO())}`); route();
+  };
+  if ($('#wake')) $('#wake').onclick = () => {
+    const bed = state.sleeping[p.id], wake = localISO();
+    if (bed >= wake) { toast('Nukahtamisesta ei ole kulunut minuuttiakaan'); return; }
+    const e = { id: uid(), personId: p.id, type: 'sleep', ts: wake, data: { bed, hours: String(sleepHours(bed, wake)), wakings: '', quality: null, notes: '' }, createdAt: wake };
+    state.entries.push(e); delete state.sleeping[p.id]; save();
+    toast(`Huomenta! Unta ${fmtHM(num(e.data.hours))}. Voit lisätä unen laadun.`, 3500);
+    location.hash = `#/uusi/sleep?edit=${e.id}`;
+  };
+  if ($('#sleepcancel')) $('#sleepcancel').onclick = () => { if (!confirm('Perutaanko nukahtamisen kirjaus?')) return; delete state.sleeping[p.id]; save(); route(); };
+}
+function lastSleepTxt(p) {
+  const e = state.entries.filter(x => x.personId === p.id && x.type === 'sleep').sort((a, b) => b.ts.localeCompare(a.ts))[0];
+  return e ? `Viimeksi ${fmtDay(e.ts)}: ${esc(entrySummary(e))}` : 'Paina nappia nukkumaan mennessä ja herätessä, niin uni lasketaan itse.';
 }
 function itemHTML(e) {
   return `<div class="item" data-id="${e.id}" data-type="${e.type}"><span class="ic">${TYPES[e.type]?.ic || '•'}</span><div><div class="t">${TYPES[e.type]?.label || e.type} <span class="muted small">${fmtDay(e.ts)} klo ${fmtTime(e.ts)}</span></div><div class="small muted">${esc(entrySummary(e))}</div></div></div>`;
@@ -458,7 +492,9 @@ function bindItems() { $$('.item[data-id]').forEach(el => el.onclick = () => { l
 
 function viewNew() {
   setTitle('Uusi merkintä');
-  const groups = [['Oireet', ['headache', 'symptom']], ['Mittaukset', ['pef', 'bp', 'spo2', 'weight', 'temp', 'glucose', 'custom']], ['Muut', ['med', 'sleep', 'mood', 'note']]];
+  const mine = tilesOf(activePerson());
+  const rest = t => t.filter(x => !mine.includes(x));
+  const groups = [[`Omat (${activePerson().name})`, mine], ['Oireet', rest(['headache', 'symptom'])], ['Mittaukset', rest(['pef', 'bp', 'spo2', 'weight', 'temp', 'glucose', 'custom'])], ['Muut', rest(['med', 'sleep', 'mood', 'note'])]].filter(g => g[1].length);
   app().innerHTML = groups.map(([g, ts]) => `<h2>${g}</h2><div class="grid">${ts.map(t => `<a class="tile" href="#/uusi/${t}"><span class="ic">${TYPES[t].ic}</span>${TYPES[t].label}</a>`).join('')}</div>`).join('') +
     `<h2>Säännöllinen seuranta</h2><a class="btn block" href="#/seuranta">⏰ Seurannat ja muistutukset</a>`;
 }
@@ -497,6 +533,10 @@ function viewForm(type, q) {
     <p class="row" style="margin-top:18px"><button class="btn primary" id="save" style="flex:1">Tallenna</button>
     ${editing ? '<button class="btn danger" id="del">Poista</button>' : ''}<a class="btn" href="javascript:history.back()">Peruuta</a></p>`;
   const frm = $('#frm'); bindFormUI(frm);
+  if (type === 'sleep') {
+    const upd = () => { const b = $('[data-k="bed"]', frm).value, w = $('[data-k="ts"]', frm).value; if (b && w && b < w) $('[data-k="hours"]', frm).value = fmtN(sleepHours(b, w), 2); };
+    frm.addEventListener('change', ev => { if (ev.target.dataset.k === 'bed' || ev.target.dataset.k === 'ts') upd(); });
+  }
   const medBox = $('[data-k="medHelped"]', frm)?.parentElement;
   const syncMed = () => { if (medBox) medBox.classList.toggle('hide', !$('[data-k="med"]', frm).value.trim()); };
   if (medBox) { syncMed(); $('[data-k="med"]', frm).addEventListener('input', syncMed); }
@@ -527,6 +567,7 @@ function viewForm(type, q) {
     ev.preventDefault();
     const d = readForm(spec, frm);
     const err = validate(type, spec, d); if (err) return toast(err);
+    if (type === 'sleep' && d.bed) d.hours = String(sleepHours(d.bed, d.ts));
     const ts = d.ts; delete d.ts;
     if (type === 'headache' && !d.med) { d.medHelped = null; d.dose = d.dose || ''; }
     if (editing) { editing.ts = ts; editing.data = d; editing.updatedAt = localISO(); }
@@ -562,8 +603,9 @@ function viewHistory(q) {
   bindItems();
 }
 
-function viewPlans() {
+function viewPlans(q = new URLSearchParams()) {
   setTitle('Seurannat');
+  const fresh = q.get('uusi') ? state.plans.find(x => x.id === q.get('uusi')) : null;
   const p = activePerson();
   const mine = state.plans.filter(x => x.personId === p.id).sort((a, b) => b.start.localeCompare(a.start));
   const active = mine.filter(x => planActive(x) || daysBetween(new Date(), parseLocal(x.start)) > 0);
@@ -575,16 +617,17 @@ function viewPlans() {
     return `<div class="card"><div class="t"><b>${TYPES[pl.type].ic} ${esc(planLabel(pl))}</b></div>
       <div class="small muted">${fmtDate(pl.start)}–${fmtDate(localISO(end))} · klo ${pl.times.map(t => t.replace(':', '.')).join(' ja ')}${pl.interval > 1 ? ` · ${pl.interval} päivän välein` : ''}</div>
       <div class="small">${total ? `Kirjattu ${done}/${total} tähänastisesta mittauskerrasta` : 'Alkaa myöhemmin'}</div>
-      <div class="row" style="margin-top:8px"><button class="btn small primary" data-ics="${pl.id}">📅 Muistutukset kalenteriin</button>
-      <a class="btn small" href="#/raportti?from=${pl.start}&to=${dayKey(end)}">Raportti</a>
+      ${planActive(pl) || daysBetween(new Date(), parseLocal(pl.start)) > 0 ? reminderButtons(pl) : ''}
+      <div class="row" style="margin-top:8px"><a class="btn small" href="#/raportti?from=${pl.start}&to=${dayKey(end)}">Raportti</a>
       <button class="btn small danger" data-delplan="${pl.id}">Poista</button></div></div>`;
   };
   app().innerHTML = `
     <p class="small muted">Seurantajakso muistuttaa mittauksista puhelimen kalenterin kautta ja näyttää etusivulla, mitkä mittaukset on tehty.</p>
+    ${fresh ? `<div class="notice"><b>Seuranta aloitettu.</b> Lisää vielä muistutukset kalenteriin: paina alta jokaista Google-kalenteri-painiketta ja tallenna tapahtuma.</div>` : ''}
     <a class="btn primary block" href="#/seuranta/uusi">+ Aloita uusi seuranta (${esc(p.name)})</a>
     <h2>Käynnissä ja tulossa</h2>${active.length ? active.map(planCard).join('') : '<p class="muted small">Ei käynnissä olevia seurantoja.</p>'}
     ${old.length ? `<h2>Päättyneet</h2>${old.map(planCard).join('')}` : ''}
-    <div class="card small muted"><b>Näin muistutukset toimivat:</b> Painike lataa kalenteritiedoston (.ics). Avaa se, niin puhelin lisää toistuvat muistutukset kalenteriin. iPhonessa valitse <i>Lisää kaikki</i>. Kalenterimerkinnässä on linkki suoraan oikeaan lomakkeeseen.</div>`;
+    <div class="card small muted"><b>Näin muistutukset toimivat:</b> Androidissa paina <i>Google-kalenteri</i>-painiketta jokaiselle kellonajalle ja tallenna toistuva tapahtuma. Tarkista, että tapahtumalla on ilmoitus. iPhonessa ja muissa kalentereissa käytä <i>Muu kalenteri (.ics)</i> ja valitse <i>Lisää kaikki</i>. Kalenterimerkinnässä on linkki suoraan oikeaan lomakkeeseen.</div>`;
   $$('[data-ics]').forEach(b => b.onclick = () => { const pl = state.plans.find(x => x.id === b.dataset.ics); download(`neonota-${pl.type}-${pl.start}.ics`, planICS(pl), 'text/calendar'); });
   $$('[data-delplan]').forEach(b => b.onclick = () => {
     if (!confirm('Poistetaanko seuranta? Merkinnät säilyvät. Poista muistutukset tarvittaessa myös kalenterista.')) return;
@@ -610,7 +653,7 @@ function viewPlanForm(q) {
       <div class="fh"><label class="f" for="pint">Joka n:s päivä</label><input id="pint" type="text" inputmode="numeric" value="${tpl.interval}"></div>
     </div>
     ${datalists()}
-    <p style="margin-top:18px"><button class="btn primary block" id="pcreate">Aloita seuranta ja lataa muistutukset</button></p>
+    <p style="margin-top:18px"><button class="btn primary block" id="pcreate">Aloita seuranta</button></p>
     <p class="small muted">Seuranta koskee henkilöä <b>${esc(p.name)}</b>.</p>`;
   $$('#tpls .chip').forEach(b => b.onclick = () => { location.hash = '#/seuranta/uusi?t=' + b.dataset.t; });
   if ($('#pmt')) $('#pmt').onchange = () => $('#pmnw').classList.toggle('hide', $('#pmt').value !== 'custom');
@@ -624,9 +667,7 @@ function viewPlanForm(q) {
     if (tpl.id === 'med') { plan.medName = $('#pmed').value.trim(); if (!plan.medName) return toast('Anna lääkkeen nimi'); }
     if (tpl.id === 'own') { plan.title = TYPES[plan.type].label + '-seuranta'; if (plan.type === 'custom') { plan.measure = $('#pmn').value.trim(); if (!plan.measure) return toast('Anna mittauksen nimi'); } }
     state.plans.push(plan); save();
-    download(`neonota-${plan.type}-${plan.start}.ics`, planICS(plan), 'text/calendar');
-    toast('Seuranta aloitettu. Avaa ladattu tiedosto, niin muistutukset lisätään kalenteriin.', 4500);
-    location.hash = '#/seuranta';
+    location.hash = '#/seuranta?uusi=' + plan.id;
   };
 }
 
@@ -854,12 +895,25 @@ function viewReport(q) {
 }
 
 // ---------- asetukset ----------
-function viewSettings() {
+function viewSettings(q = new URLSearchParams()) {
   setTitle('Asetukset');
   const counts = id => state.entries.filter(e => e.personId === id).length;
   const hasSample = state.people.some(p => p.sample);
+  const ap = activePerson(); const tiles = tilesOf(ap);
+  const order = [...tiles, ...ALL_TILES.filter(t => !tiles.includes(t))];
   app().innerHTML = `
-    <h2 style="margin-top:4px">Henkilöt</h2>
+    <h2 id="pikavalinnat" style="margin-top:4px">Etusivun pikavalinnat: ${esc(ap.name)}</h2>
+    <div class="card list" id="tiles">
+      <p class="small muted" style="margin-top:0">Valitse, mitkä kirjaustyypit näkyvät etusivulla ja missä järjestyksessä. Ensimmäinen näkyy isona painikkeena. Järjestys on henkilökohtainen.</p>
+      ${order.map((t, i) => `<div class="item" style="cursor:default;align-items:center;padding:6px 0" data-t="${t}">
+        <input type="checkbox" ${tiles.includes(t) ? 'checked' : ''} aria-label="Näytä ${TYPES[t].label}">
+        <span class="ic">${TYPES[t].ic}</span><div style="flex:1" class="t">${TYPES[t].label}</div>
+        <button class="btn small" data-up aria-label="Ylös" ${i === 0 ? 'disabled' : ''}>▲</button><button class="btn small" data-down aria-label="Alas" ${i === order.length - 1 ? 'disabled' : ''}>▼</button></div>`).join('')}
+      <p style="margin-bottom:0"><button class="btn small" id="tilesreset">Palauta oletus</button></p></div>
+    <h2>Vanhojen tietojen tuonti</h2>
+    <div class="card"><p class="small" style="margin-top:0">Tuo aiemmat merkinnät esim. Excelistä tai Google Sheetsistä valmiin pohjan avulla.</p>
+      <a class="btn block" href="#/asetukset/tuonti">📥 Tuo vanhat tiedot</a></div>
+    <h2>Henkilöt</h2>
     <div class="card list">${state.people.map(p => `<div class="item" style="cursor:default;align-items:center"><span class="dot" style="background:${p.color}"></span><div style="flex:1"><div class="t">${esc(p.name)}</div><div class="small muted">${counts(p.id)} merkintää</div></div>
       <button class="btn small" data-ren="${p.id}">Nimeä</button><button class="btn small danger" data-delp="${p.id}">Poista</button></div>`).join('')}
       <p style="margin-bottom:0"><button class="btn block" id="addp">+ Lisää henkilö</button></p></div>
@@ -877,6 +931,16 @@ function viewSettings() {
       <p>© 2026 Tuomas Ojanperä. Julkaistu MIT-lisenssillä.</p>
       <p><button class="btn small danger" id="wipe">Poista kaikki tiedot tästä laitteesta</button></p></div>`;
   $('#addp').onclick = () => { if (addPersonPrompt()) route(); };
+  const keepScroll = fn => { const y = window.scrollY; fn(); window.scrollTo(0, y); };
+  const readTiles = () => $$('#tiles .item').filter(el => $('input', el).checked).map(el => el.dataset.t);
+  const saveTiles = () => { ap.tiles = readTiles(); save(); };
+  $$('#tiles .item').forEach(el => {
+    $('input', el).onchange = saveTiles;
+    $('[data-up]', el).onclick = () => { const pr = el.previousElementSibling; if (pr && pr.classList.contains('item')) { el.parentNode.insertBefore(el, pr); saveTiles(); keepScroll(() => viewSettings(q)); } };
+    $('[data-down]', el).onclick = () => { const nx = el.nextElementSibling; if (nx && nx.classList.contains('item')) { el.parentNode.insertBefore(nx, el); saveTiles(); keepScroll(() => viewSettings(q)); } };
+  });
+  $('#tilesreset').onclick = () => { delete ap.tiles; save(); keepScroll(() => viewSettings(q)); };
+  if (q.get('osio') === 'pikavalinnat') $('#pikavalinnat').scrollIntoView();
   $$('[data-ren]').forEach(b => b.onclick = () => { const p = person(b.dataset.ren); const n = prompt('Uusi nimi:', p.name); if (n && n.trim()) { p.name = n.trim(); save(); route(); } });
   $$('[data-delp]').forEach(b => b.onclick = () => {
     const p = person(b.dataset.delp);
@@ -925,6 +989,209 @@ function viewSettings() {
     if (!confirm('Oletko varma? Tätä ei voi perua ilman varmuuskopiota.')) return;
     state = defaultState(); save(); location.hash = '#/'; route();
   };
+}
+
+// ---------- vanhojen tietojen tuonti (CSV / liitetty taulukko) ----------
+const IMPORT_TYPES = {
+  headache: ['päänsärky', 'paansarky', 'särky', 'headache'], symptom: ['oire', 'muu oire'], pef: ['pef'], bp: ['verenpaine', 'rr', 'vp'],
+  spo2: ['happisaturaatio', 'saturaatio', 'spo2', 'happi'], weight: ['paino'], temp: ['lämpö', 'lampo', 'kuume'], glucose: ['verensokeri', 'sokeri'],
+  sleep: ['uni'], med: ['lääke', 'laake', 'lääkkeet'], mood: ['vointi', 'mieliala', 'päivän vointi'], note: ['muistiinpano', 'huomio', 'huom'], custom: ['oma', 'oma mittaus', 'muu mittaus'],
+};
+const IMPORT_HELP = [
+  ['päänsärky', 'voimakkuus 0–10', 'kesto minuutteina', 'lääke ja annos'],
+  ['oire', 'oire', 'voimakkuus 0–10', 'kesto'],
+  ['pef', '1. puhallus', '2. puhallus', '3. puhallus'],
+  ['verenpaine', 'yläpaine', 'alapaine', 'syke'],
+  ['happisaturaatio', '%', 'syke', ''],
+  ['paino', 'kg', '', ''],
+  ['lämpö', '°C', '', ''],
+  ['verensokeri', 'mmol/l', '', ''],
+  ['uni', 'tunnit TAI nukahti klo', 'heräsi klo', ''],
+  ['lääke', 'nimi', 'annos', 'syy'],
+  ['vointi', 'mieliala 1–5', '', ''],
+  ['muistiinpano', '', '', ''],
+  ['oma', 'mittauksen nimi', 'arvo', 'yksikkö'],
+];
+const IMPORT_TEMPLATE = [
+  ['Henkilö', 'Päivämäärä', 'Kellonaika', 'Tyyppi', 'Arvo 1', 'Arvo 2', 'Arvo 3', 'Lisätiedot'],
+  ['Neo', '3.11.2026', '15.30', 'päänsärky', '6', '90', 'Burana 200 mg', 'Otsassa, auttoi vähän'],
+  ['Neo', '4.11.2026', '', 'uni', '21.45', '7.00', '', ''],
+  ['Neo', '5.11.2026', '', 'uni', '8,5', '', '', ''],
+  ['Neo', '5.11.2026', '19.00', 'lämpö', '38,2', '', '', 'Flunssa'],
+  ['Tuomas', '6.11.2026', '7.30', 'verenpaine', '138', '86', '68', ''],
+  ['Tuomas', '6.11.2026', '8.00', 'pef', '450', '470', '460', ''],
+  ['Tuomas', '7.11.2026', '7.00', 'paino', '84,2', '', '', ''],
+  ['Neo', '8.11.2026', '12.00', 'muistiinpano', '', '', '', 'Kouluterveydenhoitajan käynti'],
+];
+function parseTable(text) {
+  text = text.replace(/^\uFEFF/, '');
+  const first = text.split(/\r?\n/).find(l => l.trim()) || '';
+  const delim = first.includes('\t') ? '\t' : (first.split(';').length >= first.split(',').length ? ';' : ',');
+  const rows = []; let row = [], cur = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { cur += '"'; i++; } else q = false; } else cur += c; continue; }
+    if (c === '"' && cur === '') q = true;
+    else if (c === delim) { row.push(cur); cur = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cur); rows.push(row); row = []; cur = ''; }
+    else cur += c;
+  }
+  if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+  return rows.map(r => r.map(x => x.trim())).filter(r => r.some(x => x));
+}
+function parseDateFi(s) {
+  s = String(s).trim(); let m, y, mo, d;
+  if ((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) [y, mo, d] = [+m[1], +m[2], +m[3]];
+  else if ((m = s.match(/^(\d{1,2})[./](\d{1,2})[./](\d{2,4})/))) { [d, mo, y] = [+m[1], +m[2], +m[3]]; if (y < 100) y += 2000; }
+  else return null;
+  const dt = new Date(y, mo - 1, d);
+  return dt.getMonth() === mo - 1 && dt.getDate() === d ? dt : null;
+}
+function parseTimeFi(s) {
+  const m = String(s).trim().match(/^(\d{1,2})(?:[.:](\d{2}))?(?::\d{2})?$/);
+  if (!m || +m[1] > 23 || +(m[2] || 0) > 59) return null;
+  return `${pad(+m[1])}:${m[2] || '00'}`;
+}
+const isTimeLike = s => /^\d{1,2}[.:]\d{2}$/.test(String(s).trim()) && parseTimeFi(s) != null;
+function rowsToEntries(rows) {
+  if (!rows.length) return { items: [], errors: ['Taulukko on tyhjä.'] };
+  let col = { henkilö: 0, pvm: 1, klo: 2, tyyppi: 3, a1: 4, a2: 5, a3: 6, lisä: 7 };
+  const head = rows[0].map(h => h.toLowerCase());
+  if (head.some(h => h.startsWith('tyyppi'))) {
+    const f = (...names) => head.findIndex(h => names.some(n => h.startsWith(n)));
+    col = { henkilö: f('henkilö', 'nimi'), pvm: f('päivämäärä', 'pvm', 'päivä'), klo: f('kellonaika', 'klo', 'aika'), tyyppi: f('tyyppi'), a1: f('arvo 1', 'arvo1'), a2: f('arvo 2', 'arvo2'), a3: f('arvo 3', 'arvo3'), lisä: f('lisätiedot', 'huom', 'lisä') };
+    rows = rows.slice(1);
+  }
+  const g = (r, k) => (col[k] >= 0 ? (r[col[k]] ?? '') : '').trim();
+  const items = [], errors = [];
+  rows.forEach((r, i) => {
+    const line = i + 2, typeTxt = g(r, 'tyyppi').toLowerCase();
+    if (!typeTxt || typeTxt.startsWith('#')) return;
+    const type = Object.keys(IMPORT_TYPES).find(t => IMPORT_TYPES[t].includes(typeTxt));
+    if (!type) return errors.push(`Rivi ${line}: tuntematon tyyppi "${g(r, 'tyyppi')}"`);
+    const day = parseDateFi(g(r, 'pvm')); if (!day) return errors.push(`Rivi ${line}: päivämäärää "${g(r, 'pvm')}" ei tunnistettu`);
+    let time = g(r, 'klo') ? parseTimeFi(g(r, 'klo')) : (type === 'sleep' ? '07:00' : '12:00');
+    if (!time) return errors.push(`Rivi ${line}: kellonaikaa "${g(r, 'klo')}" ei tunnistettu`);
+    const a1 = g(r, 'a1'), a2 = g(r, 'a2'), a3 = g(r, 'a3'), notes = g(r, 'lisä');
+    const n = v => v === '' ? '' : (num(v) == null ? NaN : String(num(v)));
+    let d = { notes };
+    switch (type) {
+      case 'headache': {
+        const it = num(a1); if (it == null || it < 0 || it > 10) return errors.push(`Rivi ${line}: päänsäryn voimakkuus 0–10 puuttuu`);
+        const mins = num(a2);
+        const dose = (a3.match(/\d+(?:[.,]\d+)?\s?(?:mg|g|ml)/i) || [''])[0];
+        d = { intensity: Math.round(it), duration: mins == null ? null : mins < 30 ? '15' : mins < 60 ? '45' : mins <= 120 ? '90' : mins <= 240 ? '180' : mins <= 720 ? '480' : '900',
+          location: [], quality: null, symptoms: [], triggers: [], med: a3.replace(dose, '').trim(), dose, medHelped: null, impact: null, notes };
+        break;
+      }
+      case 'symptom': if (!a1) return errors.push(`Rivi ${line}: oire puuttuu`); d = { what: a1, intensity: num(a2) == null ? null : Math.round(num(a2)), duration: a3, notes }; break;
+      case 'pef': d = { timing: +time.slice(0, 2) < 13 ? 'Aamu' : 'Ilta', b1: n(a1), b2: n(a2), b3: n(a3), post: false, symptoms: [], notes }; if (pefBest(d) == null) return errors.push(`Rivi ${line}: PEF-arvo puuttuu`); break;
+      case 'bp': d = { timing: +time.slice(0, 2) < 13 ? 'Aamu' : 'Ilta', s1: n(a1), d1: n(a2), p1: n(a3), s2: '', d2: '', p2: '', arm: null, notes }; if (!(num(a1) && num(a2))) return errors.push(`Rivi ${line}: ylä- ja alapaine tarvitaan`); break;
+      case 'spo2': d = { spo2: n(a1), pulse: n(a2), situation: null, o2: false, notes }; if (!num(a1)) return errors.push(`Rivi ${line}: saturaatio puuttuu`); break;
+      case 'weight': d = { kg: n(a1), notes }; if (!num(a1)) return errors.push(`Rivi ${line}: paino puuttuu`); break;
+      case 'temp': d = { c: n(a1), method: null, med: '', notes }; if (!num(a1)) return errors.push(`Rivi ${line}: lämpö puuttuu`); break;
+      case 'glucose': d = { mmol: n(a1), timing: null, notes }; if (!num(a1)) return errors.push(`Rivi ${line}: verensokeri puuttuu`); break;
+      case 'sleep': {
+        if (isTimeLike(a1) && isTimeLike(a2)) {
+          const bedT = parseTimeFi(a1), wakeT = parseTimeFi(a2);
+          const wake = new Date(day.getFullYear(), day.getMonth(), day.getDate(), +wakeT.slice(0, 2), +wakeT.slice(3));
+          let bed = new Date(day.getFullYear(), day.getMonth(), day.getDate(), +bedT.slice(0, 2), +bedT.slice(3));
+          if (bed >= wake) bed = addDays(bed, -1);
+          time = wakeT; d = { bed: localISO(bed), hours: String(sleepHours(localISO(bed), localISO(wake))), wakings: '', quality: null, notes };
+        } else { if (num(a1) == null) return errors.push(`Rivi ${line}: unen tunnit tai nukahtamis- ja heräämisaika puuttuu`); d = { hours: String(num(a1)), wakings: '', quality: a2 || null, notes }; }
+        break;
+      }
+      case 'med': if (!a1) return errors.push(`Rivi ${line}: lääkkeen nimi puuttuu`); d = { name: a1, dose: a2, reason: a3, notes }; break;
+      case 'mood': d = { mood: num(a1) ? String(Math.round(num(a1))) : null, notes }; break;
+      case 'note': if (!notes && !a1) return errors.push(`Rivi ${line}: muistiinpano on tyhjä`); d = { text: notes || a1 }; break;
+      case 'custom': if (!a1 || !a2) return errors.push(`Rivi ${line}: mittauksen nimi ja arvo tarvitaan`); d = { name: a1, value: a2, unit: a3, notes }; break;
+    }
+    if (Object.values(d).some(v => typeof v === 'string' && v === 'NaN')) return errors.push(`Rivi ${line}: luku ei kelpaa`);
+    const ts = `${dayKey(day)}T${time}`;
+    items.push({ who: g(r, 'henkilö'), type, ts, data: d });
+  });
+  return { items, errors };
+}
+function viewImport() {
+  setTitle('Tuo vanhat tiedot');
+  const last = (state.imports || []).slice(-1)[0];
+  app().innerHTML = `
+    <div class="card small"><p style="margin-top:0"><b>Näin tuot vanhat merkinnät:</b></p>
+      <ol style="padding-left:20px;margin:0">
+        <li>Lataa pohja ja avaa se Excelissä tai Google Sheetsissä.</li>
+        <li>Kirjoita yksi merkintä per rivi. Esimerkkirivit voi poistaa.</li>
+        <li>Valitse ja kopioi taulukon rivit (otsikkorivin kanssa) ja liitä ne alla olevaan kenttään. Vaihtoehtoisesti tallenna taulukko CSV-tiedostona ja valitse se.</li>
+      </ol></div>
+    <p><button class="btn block" id="tpl">⬇️ Lataa pohja (CSV)</button></p>
+    <details class="card small"><summary><b>Sarakkeet tyypeittäin</b></summary>
+      <p>Päivämäärä muodossa 3.11.2026, kellonaika muodossa 15.30 (voi jättää tyhjäksi). Henkilö nimellä. Jos henkilöä ei ole, hänet luodaan. Tyhjä henkilö = ${esc(activePerson().name)}.</p>
+      <div class="tablewrap"><table><thead><tr><th class="l">Tyyppi</th><th class="l">Arvo 1</th><th class="l">Arvo 2</th><th class="l">Arvo 3</th></tr></thead><tbody>
+      ${IMPORT_HELP.map(r => `<tr>${r.map(c => `<td class="l">${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details>
+    <label class="f" for="imptxt">Liitä taulukon rivit tähän</label>
+    <textarea id="imptxt" style="min-height:140px;font-family:monospace;font-size:13px" placeholder="Henkilö	Päivämäärä	Kellonaika	Tyyppi	Arvo 1	Arvo 2	Arvo 3	Lisätiedot"></textarea>
+    <div class="row" style="margin-top:10px"><label class="btn" style="flex:1">📂 Valitse CSV-tiedosto<input type="file" id="impfile" accept=".csv,.txt,.tsv,text/csv,text/plain" class="hide"></label>
+      <button class="btn primary" id="imprev" style="flex:1">Esikatsele</button></div>
+    <div id="impout"></div>
+    ${last ? `<div class="card small">Viimeisin tuonti ${fmtDate(last.ts)}: ${last.count} merkintää. <button class="btn small danger" id="impundo">Peru tuonti</button></div>` : ''}`;
+  $('#tpl').onclick = () => download('neonota-tuontipohja.csv', '\uFEFF' + IMPORT_TEMPLATE.map(r => r.join(';')).join('\r\n') + '\r\n', 'text/csv');
+  $('#impfile').onchange = async ev => { const f = ev.target.files[0]; if (f) { $('#imptxt').value = await f.text(); preview(); } };
+  $('#imprev').onclick = preview;
+  if ($('#impundo')) $('#impundo').onclick = () => {
+    if (!confirm(`Poistetaanko viimeisimmässä tuonnissa lisätyt ${last.count} merkintää?`)) return;
+    state.entries = state.entries.filter(e => e.importId !== last.id);
+    state.people = state.people.filter(p => p.importId !== last.id || state.entries.some(e => e.personId === p.id));
+    if (!person(state.activePerson)) state.activePerson = state.people[0]?.id || null;
+    state.imports = state.imports.filter(x => x.id !== last.id); save(); toast('Tuonti peruttu'); route();
+  };
+  function preview() {
+    const { items, errors } = rowsToEntries(parseTable($('#imptxt').value));
+    const findP = name => name ? state.people.find(p => p.name.toLowerCase() === name.toLowerCase()) : activePerson();
+    const newPeople = [...new Set(items.filter(it => !findP(it.who)).map(it => it.who))];
+    const dupKey = e => `${e.personId}|${e.type}|${e.ts}`;
+    const existing = new Set(state.entries.map(dupKey));
+    let dups = 0;
+    items.forEach(it => { const p = findP(it.who); it.dup = !!p && existing.has(`${p.id}|${it.type}|${it.ts}`); if (it.dup) dups++; });
+    const fresh = items.filter(it => !it.dup);
+    const counts = countBy(fresh.map(it => TYPES[it.type].label));
+    $('#impout').innerHTML = `<div class="card">
+      <p style="margin-top:0"><b>${fresh.length} merkintää valmiina tuotavaksi</b>${counts.length ? ': ' + counts.map(([k, c]) => `${esc(k)} ${c}`).join(', ') : ''}.</p>
+      ${dups ? `<p class="small muted">${dups} riviä ohitetaan, koska samanlainen merkintä on jo olemassa.</p>` : ''}
+      ${newPeople.length ? `<p class="small">Luodaan uudet henkilöt: <b>${newPeople.map(esc).join(', ')}</b></p>` : ''}
+      ${errors.length ? `<div class="notice">${errors.length} riviä ei voitu lukea:<br>${errors.slice(0, 15).map(esc).join('<br>')}${errors.length > 15 ? '<br>…' : ''}</div>` : ''}
+      ${fresh.length ? `<div class="tablewrap"><table><thead><tr><th class="l">Henkilö</th><th>Aika</th><th class="l">Merkintä</th></tr></thead><tbody>
+        ${fresh.slice(0, 8).map(it => `<tr><td class="l">${esc(it.who || activePerson().name)}</td><td>${fmtDate(it.ts)} ${fmtTime(it.ts)}</td><td class="l">${TYPES[it.type].ic} ${esc(entrySummary(it))}</td></tr>`).join('')}
+        </tbody></table></div>${fresh.length > 8 ? `<p class="small muted">… ja ${fresh.length - 8} muuta</p>` : ''}
+        <p style="margin-bottom:0"><button class="btn primary block" id="impgo">Tuo ${fresh.length} merkintää</button></p>` : ''}</div>`;
+    if ($('#impgo')) $('#impgo').onclick = () => {
+      const batch = { id: uid(), ts: localISO(), count: fresh.length };
+      for (const name of newPeople) state.people.push({ id: uid(), name, color: COLORS[state.people.length % COLORS.length], importId: batch.id });
+      for (const it of fresh) { const p = findP(it.who); state.entries.push({ id: uid(), personId: p.id, type: it.type, ts: it.ts, data: it.data, createdAt: batch.ts, importId: batch.id }); }
+      state.imports = [...(state.imports || []), batch]; save();
+      toast(`Tuotiin ${fresh.length} merkintää`); location.hash = '#/historia';
+    };
+  }
+}
+
+// ---------- Google-kalenteri (Android) ----------
+function gcalLink(plan, i) {
+  const p = person(plan.personId); const time = plan.times[i];
+  const slotName = plan.times.length === 2 ? (i === 0 ? 'aamu' : 'ilta') : time.replace(':', '.');
+  const base = location.href.split('#')[0];
+  const ymd = plan.start.replace(/-/g, ''), hm = time.replace(':', '');
+  const endD = new Date(2000, 0, 1, +time.slice(0, 2), +time.slice(3) + 10);
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Helsinki';
+  const prm = new URLSearchParams({
+    action: 'TEMPLATE', text: `${TYPES[plan.type].ic} ${planLabel(plan)} ${slotName}${p ? ' – ' + p.name : ''}`,
+    dates: `${ymd}T${hm}00/${ymd}T${pad(endD.getHours())}${pad(endD.getMinutes())}00`, ctz: tz,
+    recur: `RRULE:FREQ=DAILY;INTERVAL=${plan.interval || 1};COUNT=${Math.ceil(plan.days / (plan.interval || 1))}`,
+    details: `${plan.desc || ''}\nKirjaa NeoNotaan: ${base}#/uusi/${plan.type}?plan=${plan.id}`,
+  });
+  return 'https://calendar.google.com/calendar/render?' + prm.toString();
+}
+function reminderButtons(pl) {
+  return `<div class="small muted" style="margin-top:8px">Muistutukset kalenteriin:</div><div class="row" style="margin-top:4px">
+    ${pl.times.map((t, i) => `<a class="btn small primary" target="_blank" rel="noopener" href="${esc(gcalLink(pl, i))}">📅 Google-kalenteri klo ${t.replace(':', '.')}</a>`).join('')}
+    <button class="btn small" data-ics="${pl.id}">Muu kalenteri (.ics)</button></div>`;
 }
 
 // ---------- esimerkkidata ----------
